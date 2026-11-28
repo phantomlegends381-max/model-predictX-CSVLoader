@@ -22,6 +22,17 @@ TARGET = "hours_spent"
 LABEL_COLUMNS = {TARGET, "log_hours", "hours_bucket"}
 ID_COLUMN = "project_id"
 MAX_HOURS = 140.7
+XGBOOST_PARAMETER_SPACE = {
+    "regressor__n_estimators": [150, 250, 400],
+    "regressor__max_depth": [2, 3, 4, 5],
+    "regressor__learning_rate": [0.02, 0.04, 0.06, 0.08, 0.1],
+    "regressor__min_child_weight": [1, 3, 5],
+    "regressor__subsample": [0.7, 0.85, 1.0],
+    "regressor__colsample_bytree": [0.7, 0.85, 1.0],
+    "regressor__reg_alpha": [0, 0.01, 0.1],
+    "regressor__reg_lambda": [1, 3, 8],
+    "regressor__gamma": [0, 0.05, 0.2],
+}
 
 
 def build_preprocessor(
@@ -319,18 +330,9 @@ def negative_rmsle_for_log_target(estimator, features, log_target) -> float:
     return -root_mean_squared_log_error(actual, predicted)
 
 
-def cross_validate(
+def load_training_data(
     train_path: Path,
-    folds: int,
-    search_iterations: int,
-    random_state: int,
-) -> tuple[
-    list[float],
-    list[float],
-    list[float],
-    list[dict[str, float | int]],
-    list[dict[str, float | int]],
-]:
+) -> tuple[pd.DataFrame, pd.Series, list[str], list[str], list[str]]:
     if not train_path.is_file():
         raise FileNotFoundError(f"Training CSV not found: {train_path}")
 
@@ -343,7 +345,7 @@ def cross_validate(
         for column in train.columns
         if column not in LABEL_COLUMNS and column != ID_COLUMN
     ]
-    features = train.loc[:, feature_columns]
+    features = train.loc[:, feature_columns].copy()
     target = pd.to_numeric(train[TARGET], errors="raise")
     if target.isna().any() or not np.isfinite(target.to_numpy()).all():
         raise ValueError(f"{TARGET!r} must contain only finite values")
@@ -364,6 +366,24 @@ def cross_validate(
     numeric_columns = [
         column for column in feature_columns if column not in categorical_columns
     ]
+    return features, target, feature_columns, numeric_columns, categorical_columns
+
+
+def cross_validate(
+    train_path: Path,
+    folds: int,
+    search_iterations: int,
+    random_state: int,
+) -> tuple[
+    list[float],
+    list[float],
+    list[float],
+    list[dict[str, float | int]],
+    list[dict[str, float | int]],
+]:
+    features, target, _, numeric_columns, categorical_columns = load_training_data(
+        train_path
+    )
 
     cross_validation = KFold(
         n_splits=folds,
@@ -375,17 +395,6 @@ def cross_validate(
     neural_scores = []
     xgboost_parameters = []
     neural_parameters = []
-    parameter_space = {
-        "regressor__n_estimators": [150, 250, 400],
-        "regressor__max_depth": [2, 3, 4, 5],
-        "regressor__learning_rate": [0.02, 0.04, 0.06, 0.08, 0.1],
-        "regressor__min_child_weight": [1, 3, 5],
-        "regressor__subsample": [0.7, 0.85, 1.0],
-        "regressor__colsample_bytree": [0.7, 0.85, 1.0],
-        "regressor__reg_alpha": [0, 0.01, 0.1],
-        "regressor__reg_lambda": [1, 3, 8],
-        "regressor__gamma": [0, 0.05, 0.2],
-    }
     for fold_index, (train_indices, validation_indices) in enumerate(
         cross_validation.split(features)
     ):
@@ -431,7 +440,7 @@ def cross_validate(
         )
         search = RandomizedSearchCV(
             estimator=xgboost_model,
-            param_distributions=parameter_space,
+            param_distributions=XGBOOST_PARAMETER_SPACE,
             n_iter=search_iterations,
             scoring=negative_rmsle_for_log_target,
             cv=KFold(n_splits=3, shuffle=True, random_state=random_state + fold_index),
@@ -491,18 +500,102 @@ def cross_validate(
     )
 
 
+def predict(
+    train_path: Path,
+    test_path: Path,
+    output_path: Path,
+    folds: int,
+    search_iterations: int,
+    random_state: int,
+) -> tuple[float, dict[str, float | int]]:
+    features, target, feature_columns, numeric_columns, categorical_columns = (
+        load_training_data(train_path)
+    )
+    if not test_path.is_file():
+        raise FileNotFoundError(
+            f"Test CSV not found: {test_path}. Add test.csv or pass its location "
+            "with --test."
+        )
+
+    test = pd.read_csv(test_path)
+    if test.empty:
+        raise ValueError(f"{test_path} contains no projects to predict")
+    if ID_COLUMN not in test.columns:
+        raise ValueError(f"{test_path} must contain a {ID_COLUMN!r} column")
+    missing_columns = sorted(set(feature_columns) - set(test.columns))
+    if missing_columns:
+        raise ValueError(f"{test_path} is missing feature columns: {missing_columns}")
+
+    test_features = test.loc[:, feature_columns].copy()
+    for column in categorical_columns:
+        test_features[column] = test_features[column].map(
+            lambda value: str(value) if pd.notna(value) else np.nan
+        )
+
+    model = build_model(
+        numeric_columns,
+        categorical_columns,
+        XGBRegressor(
+            objective="reg:squarederror",
+            eval_metric="rmse",
+            tree_method="hist",
+            n_jobs=1,
+            random_state=random_state,
+        ),
+    )
+    search = RandomizedSearchCV(
+        estimator=model,
+        param_distributions=XGBOOST_PARAMETER_SPACE,
+        n_iter=search_iterations,
+        scoring=negative_rmsle_for_log_target,
+        cv=KFold(n_splits=folds, shuffle=True, random_state=random_state),
+        random_state=random_state,
+        n_jobs=-1,
+        refit=True,
+        error_score="raise",
+    )
+    search.fit(features, np.log1p(target))
+
+    predicted_log_hours = search.best_estimator_.predict(test_features)
+    predictions = np.clip(np.expm1(predicted_log_hours), 0, MAX_HOURS)
+    result = pd.DataFrame({ID_COLUMN: test[ID_COLUMN], TARGET: predictions})
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    result.to_csv(output_path, index=False)
+    return -float(search.best_score_), search.best_params_
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Compare Extra Trees, tuned XGBoost, and an early-stopped PyTorch MLP "
-            "using nested cross-validation."
+            "Train tuned XGBoost on train.csv and predict projects in test.csv."
         )
     )
     parser.add_argument("--train", type=Path, default=Path("train.csv"))
+    parser.add_argument("--test", type=Path, default=Path("test.csv"))
+    parser.add_argument("--output", type=Path, default=Path("submission.csv"))
+    parser.add_argument(
+        "--evaluate",
+        action="store_true",
+        help="Run nested cross-validation instead of generating predictions.",
+    )
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--search-iterations", type=int, default=8)
     parser.add_argument("--random-state", type=int, default=42)
     args = parser.parse_args()
+    if not args.evaluate:
+        cv_rmsle, best_params = predict(
+            args.train,
+            args.test,
+            args.output,
+            args.folds,
+            args.search_iterations,
+            args.random_state,
+        )
+        print(f"Best tuning-CV RMSLE: {cv_rmsle:.5f}")
+        print(f"Best XGBoost parameters: {best_params}")
+        print(f"Wrote predictions to {args.output}")
+        return
+
     (
         baseline_scores,
         xgboost_scores,
