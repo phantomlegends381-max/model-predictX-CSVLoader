@@ -2,8 +2,10 @@ The script only uses train.csv. By default it compares three models: Extra Trees
 In order to run this.
 Install dependencies and run the predictor from the directory containing the CSV
 files:
+```powershell
 python -m pip install -r requirements.txt
 python predict.py
+```
 You can change stuff with a few flags:
 
 --train to use a different CSV
