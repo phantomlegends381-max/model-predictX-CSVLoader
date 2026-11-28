@@ -18,9 +18,10 @@ choose a different CSV, `--folds` to change the number of outer folds,
 to change the reproducible splits.
 
 All models exclude `project_id` and all three label columns from their
-features. Imputation, scaling, and one-hot encoding are fit within each
-training fold. XGBoost tunes tree count, depth, learning rate, row and feature
-subsampling, and regularization. The PyTorch model is a residual fully
+features. Missing-value imputation and one-hot encoding are fit within each
+training fold. The PyTorch MLP additionally scales numeric features using only
+its training rows. XGBoost tunes tree count, depth, learning rate, row and
+feature subsampling, and regularization. The PyTorch model is a residual fully
 connected network for tabular data, with LayerNorm, GELU, dropout, AdamW,
 gradient clipping, a learning-rate schedule, and early stopping. Its parameter
 settings are defined in `TorchTabularRegressor` in `predict.py`. All models
