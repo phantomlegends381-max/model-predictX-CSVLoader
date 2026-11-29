@@ -3,13 +3,19 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from catboost import CatBoostRegressor
 from pandas.api.types import is_bool_dtype, is_object_dtype, is_string_dtype
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import ExtraTreesRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import root_mean_squared_log_error
-from sklearn.model_selection import KFold, RandomizedSearchCV, train_test_split
+from sklearn.model_selection import (
+    KFold,
+    ParameterSampler,
+    RandomizedSearchCV,
+    train_test_split,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 import torch
@@ -33,6 +39,14 @@ XGBOOST_PARAMETER_SPACE = {
     "regressor__reg_alpha": [0, 0.01, 0.1],
     "regressor__reg_lambda": [1, 3, 8],
     "regressor__gamma": [0, 0.05, 0.2],
+}
+CATBOOST_PARAMETER_SPACE = {
+    "iterations": [350, 500, 700],
+    "depth": [4, 5, 6],
+    "learning_rate": [0.03, 0.05, 0.08],
+    "l2_leaf_reg": [3, 7, 12],
+    "random_strength": [0.1, 0.5, 1.5],
+    "bagging_temperature": [0, 0.5, 1.5],
 }
 
 
@@ -331,6 +345,90 @@ def negative_rmsle_for_log_target(estimator, features, log_target) -> float:
     return -root_mean_squared_log_error(actual, predicted)
 
 
+def prepare_catboost_features(
+    features: pd.DataFrame,
+    categorical_columns: list[str],
+) -> pd.DataFrame:
+    prepared = features.copy()
+    for column in categorical_columns:
+        prepared[column] = prepared[column].map(
+            lambda value: str(value) if pd.notna(value) else "__missing__"
+        )
+    return prepared
+
+
+def build_catboost_model(
+    parameters: dict[str, float | int],
+    categorical_columns: list[str],
+    random_state: int,
+) -> CatBoostRegressor:
+    return CatBoostRegressor(
+        **parameters,
+        loss_function="RMSE",
+        cat_features=categorical_columns,
+        verbose=False,
+        thread_count=4,
+        allow_writing_files=False,
+        random_seed=random_state,
+    )
+
+
+def tune_catboost(
+    features: pd.DataFrame,
+    target: pd.Series,
+    categorical_columns: list[str],
+    folds: int,
+    search_iterations: int,
+    random_state: int,
+) -> tuple[float, dict[str, float | int]]:
+    prepared_features = prepare_catboost_features(features, categorical_columns)
+    cross_validation = KFold(
+        n_splits=folds,
+        shuffle=True,
+        random_state=random_state,
+    )
+    parameter_samples = ParameterSampler(
+        CATBOOST_PARAMETER_SPACE,
+        n_iter=search_iterations,
+        random_state=random_state,
+    )
+    best_score = float("inf")
+    best_parameters = None
+    for parameters in parameter_samples:
+        fold_scores = []
+        for fit_indices, validation_indices in cross_validation.split(
+            prepared_features
+        ):
+            model = build_catboost_model(
+                parameters,
+                categorical_columns,
+                random_state,
+            )
+            model.fit(
+                prepared_features.iloc[fit_indices],
+                np.log1p(target.iloc[fit_indices]),
+            )
+            predictions = np.clip(
+                np.expm1(model.predict(prepared_features.iloc[validation_indices])),
+                0,
+                MAX_HOURS,
+            )
+            fold_scores.append(
+                root_mean_squared_log_error(
+                    target.iloc[validation_indices],
+                    predictions,
+                )
+            )
+        mean_score = float(np.mean(fold_scores))
+        if mean_score < best_score:
+            best_score = mean_score
+            best_parameters = parameters
+
+    if best_parameters is None:
+        raise RuntimeError("CatBoost parameter search did not evaluate any settings")
+    return best_score, best_parameters
+
+
 def load_training_data(
     train_path: Path,
 ) -> tuple[pd.DataFrame, pd.Series, list[str], list[str], list[str]]:
@@ -379,6 +477,8 @@ def cross_validate(
     list[float],
     list[float],
     list[float],
+    list[float],
+    list[dict[str, float | int]],
     list[dict[str, float | int]],
     list[dict[str, float | int]],
 ]:
@@ -393,8 +493,10 @@ def cross_validate(
     )
     baseline_scores = []
     xgboost_scores = []
+    catboost_scores = []
     neural_scores = []
     xgboost_parameters = []
+    catboost_parameters = []
     neural_parameters = []
     for fold_index, (train_indices, validation_indices) in enumerate(
         cross_validation.split(features)
@@ -466,6 +568,38 @@ def cross_validate(
             }
         )
 
+        _, catboost_params = tune_catboost(
+            fold_features,
+            fold_target,
+            categorical_columns,
+            folds=3,
+            search_iterations=search_iterations,
+            random_state=random_state + fold_index,
+        )
+        catboost_model = build_catboost_model(
+            catboost_params,
+            categorical_columns,
+            random_state + fold_index,
+        )
+        prepared_fold_features = prepare_catboost_features(
+            fold_features,
+            categorical_columns,
+        )
+        prepared_validation_features = prepare_catboost_features(
+            validation_features,
+            categorical_columns,
+        )
+        catboost_model.fit(prepared_fold_features, np.log1p(fold_target))
+        catboost_predictions = np.clip(
+            np.expm1(catboost_model.predict(prepared_validation_features)),
+            0,
+            MAX_HOURS,
+        )
+        catboost_scores.append(
+            root_mean_squared_log_error(validation_target, catboost_predictions)
+        )
+        catboost_parameters.append(catboost_params)
+
         neural_model = TorchTabularRegressor(
             numeric_columns,
             categorical_columns,
@@ -495,8 +629,10 @@ def cross_validate(
     return (
         baseline_scores,
         xgboost_scores,
+        catboost_scores,
         neural_scores,
         xgboost_parameters,
+        catboost_parameters,
         neural_parameters,
     )
 
@@ -509,7 +645,7 @@ def predict(
     search_iterations: int,
     random_state: int,
 ) -> tuple[float, dict[str, float | int]]:
-    features, target, feature_columns, numeric_columns, categorical_columns = (
+    features, target, feature_columns, _, categorical_columns = (
         load_training_data(train_path)
     )
     if not test_path.is_file():
@@ -528,47 +664,36 @@ def predict(
         raise ValueError(f"{test_path} is missing feature columns: {missing_columns}")
 
     test_features = test.loc[:, feature_columns].copy()
-    for column in categorical_columns:
-        test_features[column] = test_features[column].map(
-            lambda value: str(value) if pd.notna(value) else np.nan
-        )
-
-    model = build_model(
-        numeric_columns,
+    prepared_features = prepare_catboost_features(features, categorical_columns)
+    prepared_test_features = prepare_catboost_features(
+        test_features,
         categorical_columns,
-        XGBRegressor(
-            objective="reg:squarederror",
-            eval_metric="rmse",
-            tree_method="hist",
-            n_jobs=1,
-            random_state=random_state,
-        ),
     )
-    search = RandomizedSearchCV(
-        estimator=model,
-        param_distributions=XGBOOST_PARAMETER_SPACE,
-        n_iter=search_iterations,
-        scoring=negative_rmsle_for_log_target,
-        cv=KFold(n_splits=folds, shuffle=True, random_state=random_state),
-        random_state=random_state,
-        n_jobs=-1,
-        refit=True,
-        error_score="raise",
+    cv_rmsle, best_params = tune_catboost(
+        features,
+        target,
+        categorical_columns,
+        folds,
+        search_iterations,
+        random_state,
     )
-    search.fit(features, np.log1p(target))
-
-    predicted_log_hours = search.best_estimator_.predict(test_features)
-    predictions = np.clip(np.expm1(predicted_log_hours), 0, MAX_HOURS)
+    model = build_catboost_model(best_params, categorical_columns, random_state)
+    model.fit(prepared_features, np.log1p(target))
+    predictions = np.clip(
+        np.expm1(model.predict(prepared_test_features)),
+        0,
+        MAX_HOURS,
+    )
     result = pd.DataFrame({ID_COLUMN: test[ID_COLUMN], TARGET: predictions})
     output_path.parent.mkdir(parents=True, exist_ok=True)
     result.to_csv(output_path, index=False)
-    return -float(search.best_score_), search.best_params_
+    return cv_rmsle, best_params
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Train tuned XGBoost on train.csv and predict projects in test.csv."
+            "Tune CatBoost on train.csv and predict projects in test.csv."
         )
     )
     parser.add_argument("--train", type=Path, default=Path("train.csv"))
@@ -593,15 +718,17 @@ def main() -> None:
             args.random_state,
         )
         print(f"Best tuning-CV RMSLE: {cv_rmsle:.5f}")
-        print(f"Best XGBoost parameters: {best_params}")
+        print(f"Selected CatBoost parameters: {best_params}")
         print(f"Wrote predictions to {args.output}")
         return
 
     (
         baseline_scores,
         xgboost_scores,
+        catboost_scores,
         neural_scores,
         xgboost_parameters,
+        catboost_parameters,
         neural_parameters,
     ) = cross_validate(
         args.train,
@@ -609,30 +736,45 @@ def main() -> None:
         args.search_iterations,
         args.random_state,
     )
-    for index, (baseline, xgboost, neural, xgb_params, nn_params) in enumerate(
+    for index, (
+        baseline,
+        xgboost,
+        catboost,
+        neural,
+        xgb_params,
+        cat_params,
+        nn_params,
+    ) in enumerate(
         zip(
             baseline_scores,
             xgboost_scores,
+            catboost_scores,
             neural_scores,
             xgboost_parameters,
+            catboost_parameters,
             neural_parameters,
         ),
         start=1,
     ):
         print(
             f"Fold {index}: Extra Trees RMSLE {baseline:.5f}; "
-            f"XGBoost RMSLE {xgboost:.5f}; PyTorch MLP RMSLE {neural:.5f}"
+            f"XGBoost RMSLE {xgboost:.5f}; CatBoost RMSLE {catboost:.5f}; "
+            f"PyTorch MLP RMSLE {neural:.5f}"
         )
         print(f"  XGBoost parameters: {xgb_params}")
+        print(f"  CatBoost parameters: {cat_params}")
         print(f"  PyTorch MLP parameters: {nn_params}")
     baseline_mean = np.mean(baseline_scores)
     xgboost_mean = np.mean(xgboost_scores)
+    catboost_mean = np.mean(catboost_scores)
     neural_mean = np.mean(neural_scores)
     print(f"Extra Trees mean RMSLE: {baseline_mean:.5f} +/- {np.std(baseline_scores):.5f}")
     print(f"XGBoost mean RMSLE: {xgboost_mean:.5f} +/- {np.std(xgboost_scores):.5f}")
+    print(f"CatBoost mean RMSLE: {catboost_mean:.5f} +/- {np.std(catboost_scores):.5f}")
     print(f"PyTorch MLP mean RMSLE: {neural_mean:.5f} +/- {np.std(neural_scores):.5f}")
     print(f"XGBoost improvement vs Extra Trees: {baseline_mean - xgboost_mean:.5f}")
     print(f"MLP improvement vs Extra Trees: {baseline_mean - neural_mean:.5f}")
+    print(f"CatBoost improvement vs Extra Trees: {baseline_mean - catboost_mean:.5f}")
 
 
 if __name__ == "__main__":
