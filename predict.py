@@ -22,6 +22,7 @@ TARGET = "hours_spent"
 LABEL_COLUMNS = {TARGET, "log_hours", "hours_bucket"}
 ID_COLUMN = "project_id"
 MAX_HOURS = 140.7
+DEFAULT_OUTPUT = Path(__file__).resolve().parent / "predictions.csv"
 XGBOOST_PARAMETER_SPACE = {
     "regressor__n_estimators": [150, 250, 400],
     "regressor__max_depth": [2, 3, 4, 5],
@@ -572,7 +573,7 @@ def main() -> None:
     )
     parser.add_argument("--train", type=Path, default=Path("train.csv"))
     parser.add_argument("--test", type=Path, default=Path("test.csv"))
-    parser.add_argument("--output", type=Path, default=Path("submission.csv"))
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument(
         "--evaluate",
         action="store_true",

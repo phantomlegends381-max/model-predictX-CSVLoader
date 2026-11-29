@@ -9,13 +9,13 @@ python predict.py
 
 `test.csv` must contain `project_id` and the feature columns, but no label
 columns. The script tunes XGBoost with randomized 5-fold cross-validation,
-refits the best pipeline on all of `train.csv`, and writes
-`submission.csv` with `project_id,hours_spent`. It prints the tuning CV score
-and selected parameters. The tuning score is for model selection, not an
-unbiased estimate of generalization. The fitted estimator stays in memory;
-no serialized model file is saved.
+refits the best pipeline on all of `train.csv`, and writes `predictions.csv`
+beside `predict.py` with `project_id,hours_spent`. It prints the tuning CV
+score and selected parameters. The tuning score is for model selection, not an
+unbiased estimate of generalization. The fitted estimator stays in memory; no
+serialized model file is saved.
 
-For an honest model comparison, run nested evaluation without `test.csv`:
+For an better model compare, run nested evaluation without `test.csv`:
 
 ```powershell
 python predict.py --evaluate
