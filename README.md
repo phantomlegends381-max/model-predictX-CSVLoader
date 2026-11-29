@@ -36,3 +36,15 @@ Use `--train`, `--test`, or `--output` to select file paths.
 evaluation. If you create `test.csv` by copying rows from `train.csv`, this
 checks the prediction workflow only; those rows were already seen during
 training, so the resulting predictions do not measure generalization.
+
+To inspect out-of-fold errors, high-hour underprediction, feature correlations,
+and repeated feature rows, run:
+
+```powershell
+python analyze_errors.py
+```
+
+This writes `oof_predictions.csv` beside the script. Its fixed CatBoost
+parameters are for diagnostics; the reported OOF score is not an unbiased
+estimate after parameter selection. The folds represent random projects, not
+unseen authors, because the dataset contains no author-group ID.
