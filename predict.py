@@ -11,10 +11,9 @@ from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import root_mean_squared_log_error
 from sklearn.model_selection import (
-    KFold,
     ParameterSampler,
     RandomizedSearchCV,
-    train_test_split,
+    StratifiedGroupKFold,
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -224,16 +223,23 @@ class TorchTabularRegressor(RegressorMixin, BaseEstimator):
             scheduler.step()
         return network
 
-    def fit(self, features: pd.DataFrame, target: np.ndarray) -> "TorchTabularRegressor":
+    def fit(
+        self,
+        features: pd.DataFrame,
+        target: np.ndarray,
+        groups: np.ndarray | None = None,
+    ) -> "TorchTabularRegressor":
         if len(features) < 10:
             raise ValueError("At least 10 rows are required to train the neural network")
 
         target_array = np.asarray(target, dtype=np.float32)
-        fit_indices, stop_indices = train_test_split(
-            np.arange(len(features)),
-            test_size=0.15,
+        fit_indices, stop_indices = make_grouped_cv_splits(
+            features,
+            pd.Series(target_array),
+            folds=5,
             random_state=self.random_state,
-        )
+            groups=groups,
+        )[0]
         early_stopping_preprocessor = build_preprocessor(
             self.numeric_columns,
             self.categorical_columns,
@@ -429,10 +435,11 @@ def tune_catboost(
     random_state: int,
 ) -> tuple[float, dict[str, float | int]]:
     prepared_features = prepare_catboost_features(features, categorical_columns)
-    cross_validation = KFold(
-        n_splits=folds,
-        shuffle=True,
-        random_state=random_state,
+    cross_validation = make_grouped_cv_splits(
+        features,
+        target,
+        folds,
+        random_state,
     )
     parameter_samples = ParameterSampler(
         CATBOOST_PARAMETER_SPACE,
@@ -443,9 +450,7 @@ def tune_catboost(
     best_parameters = None
     for parameters in parameter_samples:
         fold_scores = []
-        for fit_indices, validation_indices in cross_validation.split(
-            prepared_features
-        ):
+        for fit_indices, validation_indices in cross_validation:
             model = build_catboost_model(
                 parameters,
                 categorical_columns,
@@ -515,6 +520,42 @@ def load_training_data(
     return features, target, feature_columns, numeric_columns, categorical_columns
 
 
+def make_grouped_cv_splits(
+    features: pd.DataFrame,
+    target: pd.Series,
+    folds: int,
+    random_state: int,
+    groups: np.ndarray | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    if folds < 2:
+        raise ValueError("folds must be at least 2")
+    if len(features) != len(target):
+        raise ValueError("features and target must contain the same number of rows")
+    if groups is None:
+        groups = pd.util.hash_pandas_object(features, index=False).to_numpy()
+    if len(groups) != len(features):
+        raise ValueError("groups and features must contain the same number of rows")
+    if len(np.unique(groups)) < folds:
+        raise ValueError("There must be at least one distinct group per CV fold")
+    quantile_bins = min(10, max(folds, len(target) // folds))
+    target_strata = pd.qcut(
+        np.log1p(target),
+        q=quantile_bins,
+        labels=False,
+        duplicates="drop",
+    )
+    if target_strata.isna().any() or target_strata.nunique() < folds:
+        raise ValueError(
+            "Target values do not support the requested stratified CV folds"
+        )
+    splitter = StratifiedGroupKFold(
+        n_splits=folds,
+        shuffle=True,
+        random_state=random_state,
+    )
+    return list(splitter.split(features, target_strata, groups))
+
+
 def cross_validate(
     train_path: Path,
     folds: int,
@@ -535,10 +576,11 @@ def cross_validate(
         train_path
     )
 
-    cross_validation = KFold(
-        n_splits=folds,
-        shuffle=True,
-        random_state=random_state,
+    cross_validation = make_grouped_cv_splits(
+        features,
+        target,
+        folds,
+        random_state,
     )
     baseline_scores = []
     xgboost_scores = []
@@ -550,7 +592,7 @@ def cross_validate(
     catboost_parameters = []
     neural_parameters = []
     for fold_index, (train_indices, validation_indices) in enumerate(
-        cross_validation.split(features)
+        cross_validation
     ):
         fold_features = features.iloc[train_indices]
         fold_target = target.iloc[train_indices]
@@ -597,7 +639,12 @@ def cross_validate(
             param_distributions=XGBOOST_PARAMETER_SPACE,
             n_iter=search_iterations,
             scoring=negative_rmsle_for_log_target,
-            cv=KFold(n_splits=3, shuffle=True, random_state=random_state + fold_index),
+            cv=make_grouped_cv_splits(
+                fold_features,
+                fold_target,
+                3,
+                random_state + fold_index,
+            ),
             random_state=random_state + fold_index,
             n_jobs=-1,
             refit=True,

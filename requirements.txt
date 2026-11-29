@@ -1,6 +1,8 @@
 numpy>=1.24
 pandas>=2.0
 scikit-learn>=1.4
+scipy>=1.10
 catboost>=1.2.8
+lightgbm>=4.0
 torch>=2.6
 xgboost>=2.1

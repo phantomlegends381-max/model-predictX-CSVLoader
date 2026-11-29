@@ -4,7 +4,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.metrics import root_mean_squared_log_error
-from sklearn.model_selection import KFold
 
 from predict import (
     CATBOOST_BLEND_WEIGHT,
@@ -14,6 +13,7 @@ from predict import (
     build_catboost_model,
     build_hist_gradient_boosting_model,
     load_training_data,
+    make_grouped_cv_splits,
     prepare_catboost_features,
 )
 
@@ -37,6 +37,7 @@ def summarize_errors(frame: pd.DataFrame) -> pd.Series:
             "rmsle": np.sqrt(frame["squared_log_error"].mean()),
             "mean_log_residual": frame["log_residual"].mean(),
             "underprediction_rate": (frame["log_residual"] > 0).mean(),
+            "max_abs_log_error": frame["log_residual"].abs().max(),
         }
     )
 
@@ -61,14 +62,15 @@ def create_oof_predictions(
     catboost_predictions_oof = np.full(len(target), np.nan)
     hist_predictions_oof = np.full(len(target), np.nan)
     fold_numbers = np.full(len(target), -1)
-    cross_validation = KFold(
-        n_splits=folds,
-        shuffle=True,
-        random_state=random_state,
+    cross_validation = make_grouped_cv_splits(
+        features,
+        target,
+        folds,
+        random_state,
     )
 
     for fold, (train_indices, validation_indices) in enumerate(
-        cross_validation.split(prepared),
+        cross_validation,
         start=1,
     ):
         model = build_catboost_model(
@@ -167,21 +169,43 @@ def create_oof_predictions(
     if "page_weight_kb" in errors:
         errors["site_metrics_missing"] = errors["page_weight_kb"].isna()
 
+    feature_hashes = pd.util.hash_pandas_object(features, index=False)
+    repeated_profiles = (
+        pd.DataFrame({"feature_hash": feature_hashes, "fold": fold_numbers})
+        .groupby("feature_hash")
+        .agg(rows=("fold", "size"), folds=("fold", "nunique"))
+    )
+    repeated_profiles = repeated_profiles[repeated_profiles["rows"] > 1]
+    split_duplicate_profiles = int((repeated_profiles["folds"] > 1).sum())
+    if split_duplicate_profiles:
+        raise RuntimeError(
+            "Repeated feature profiles crossed validation folds: "
+            f"{split_duplicate_profiles}"
+        )
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     errors.to_csv(output_path, index=False)
     print(
-        "\nFixed-parameter random-project OOF RMSLE: "
+        "\nFixed-parameter duplicate-grouped OOF RMSLE: "
         f"{root_mean_squared_log_error(target, out_of_fold_predictions):.5f}"
     )
     print(
         "This is a residual diagnostic, not an unbiased tuned-model score; "
         "the parameters were selected in an earlier search."
     )
-    print("\nErrors by true-hours bucket:")
     print(
+        "\nErrors by true-hours bucket, ranked by RMSLE "
+        "(worst band first; max_abs_log_error marks the worst row):"
+    )
+    bucket_errors = (
         errors.groupby("target_bucket", observed=True)
         .apply(summarize_errors)
-        .to_string()
+        .sort_values("rmsle", ascending=False)
+    )
+    print(bucket_errors.to_string())
+    print(
+        "\nRepeated feature profiles crossing CV folds: "
+        f"{split_duplicate_profiles}"
     )
 
     high_hours = errors[errors["hours_true"] >= 60]
@@ -233,7 +257,6 @@ def create_oof_predictions(
     print("\nMost correlated numeric feature pairs (Spearman):")
     print(correlated_pairs.to_string())
 
-    feature_hashes = pd.util.hash_pandas_object(features, index=False)
     duplicate_groups = (
         pd.DataFrame(
             {
