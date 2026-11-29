@@ -7,9 +7,12 @@ from sklearn.metrics import root_mean_squared_log_error
 from sklearn.model_selection import KFold
 
 from predict import (
+    CATBOOST_BLEND_WEIGHT,
     ID_COLUMN,
+    LOG_MAX_HOURS,
     MAX_HOURS,
     build_catboost_model,
+    build_hist_gradient_boosting_model,
     load_training_data,
     prepare_catboost_features,
 )
@@ -44,7 +47,9 @@ def create_oof_predictions(
     folds: int,
     random_state: int,
 ) -> None:
-    features, target, _, _, categorical_columns = load_training_data(train_path)
+    features, target, _, numeric_columns, categorical_columns = load_training_data(
+        train_path
+    )
     train = pd.read_csv(train_path)
     if ID_COLUMN not in train.columns:
         raise ValueError(f"{train_path} must contain a {ID_COLUMN!r} column")
@@ -53,6 +58,8 @@ def create_oof_predictions(
 
     prepared = prepare_catboost_features(features, categorical_columns)
     out_of_fold_predictions = np.full(len(target), np.nan)
+    catboost_predictions_oof = np.full(len(target), np.nan)
+    hist_predictions_oof = np.full(len(target), np.nan)
     fold_numbers = np.full(len(target), -1)
     cross_validation = KFold(
         n_splits=folds,
@@ -73,11 +80,40 @@ def create_oof_predictions(
             prepared.iloc[train_indices],
             np.log1p(target.iloc[train_indices]),
         )
+        catboost_log_predictions = np.clip(
+            model.predict(prepared.iloc[validation_indices]),
+            0,
+            LOG_MAX_HOURS,
+        )
+        hist_gradient_boosting = build_hist_gradient_boosting_model(
+            numeric_columns,
+            categorical_columns,
+            random_state + fold,
+        )
+        hist_gradient_boosting.fit(
+            features.iloc[train_indices],
+            np.log1p(target.iloc[train_indices]),
+        )
+        hist_log_predictions = np.clip(
+            hist_gradient_boosting.predict(features.iloc[validation_indices]),
+            0,
+            LOG_MAX_HOURS,
+        )
+        blended_log_predictions = np.clip(
+            CATBOOST_BLEND_WEIGHT * catboost_log_predictions
+            + (1 - CATBOOST_BLEND_WEIGHT) * hist_log_predictions,
+            0,
+            LOG_MAX_HOURS,
+        )
         predictions = np.clip(
-            np.expm1(model.predict(prepared.iloc[validation_indices])),
+            np.expm1(blended_log_predictions),
             0,
             MAX_HOURS,
         )
+        catboost_predictions_oof[validation_indices] = np.expm1(
+            catboost_log_predictions
+        )
+        hist_predictions_oof[validation_indices] = np.expm1(hist_log_predictions)
         out_of_fold_predictions[validation_indices] = predictions
         fold_numbers[validation_indices] = fold
         print(
@@ -94,6 +130,8 @@ def create_oof_predictions(
             ID_COLUMN: train[ID_COLUMN],
             "hours_true": target,
             "hours_pred": out_of_fold_predictions,
+            "catboost_pred": catboost_predictions_oof,
+            "histgb_pred": hist_predictions_oof,
             "fold": fold_numbers,
         }
     )

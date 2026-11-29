@@ -7,7 +7,7 @@ from catboost import CatBoostRegressor
 from pandas.api.types import is_bool_dtype, is_object_dtype, is_string_dtype
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import ExtraTreesRegressor
+from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import root_mean_squared_log_error
 from sklearn.model_selection import (
@@ -28,6 +28,8 @@ TARGET = "hours_spent"
 LABEL_COLUMNS = {TARGET, "log_hours", "hours_bucket"}
 ID_COLUMN = "project_id"
 MAX_HOURS = 140.7
+CATBOOST_BLEND_WEIGHT = 0.58
+LOG_MAX_HOURS = float(np.log1p(MAX_HOURS))
 DEFAULT_OUTPUT = Path(__file__).resolve().parent / "predictions.csv"
 XGBOOST_PARAMETER_SPACE = {
     "regressor__n_estimators": [150, 250, 400],
@@ -373,6 +375,51 @@ def build_catboost_model(
     )
 
 
+def build_hist_gradient_boosting_model(
+    numeric_columns: list[str],
+    categorical_columns: list[str],
+    random_state: int,
+) -> Pipeline:
+    categorical_pipeline = Pipeline(
+        [
+            ("imputer", SimpleImputer(strategy="constant", fill_value="__missing__")),
+            (
+                "one_hot",
+                OneHotEncoder(
+                    handle_unknown="ignore",
+                    sparse_output=False,
+                    min_frequency=10,
+                ),
+            ),
+        ]
+    )
+    preprocessor = ColumnTransformer(
+        [
+            ("categorical", categorical_pipeline, categorical_columns),
+            ("numeric", "passthrough", numeric_columns),
+        ],
+        sparse_threshold=0,
+    )
+    return Pipeline(
+        [
+            ("preprocessing", preprocessor),
+            (
+                "regressor",
+                HistGradientBoostingRegressor(
+                    loss="squared_error",
+                    learning_rate=0.05,
+                    max_iter=250,
+                    max_leaf_nodes=15,
+                    min_samples_leaf=40,
+                    l2_regularization=5.0,
+                    early_stopping=False,
+                    random_state=random_state,
+                ),
+            ),
+        ]
+    )
+
+
 def tune_catboost(
     features: pd.DataFrame,
     target: pd.Series,
@@ -478,6 +525,8 @@ def cross_validate(
     list[float],
     list[float],
     list[float],
+    list[float],
+    list[float],
     list[dict[str, float | int]],
     list[dict[str, float | int]],
     list[dict[str, float | int]],
@@ -494,6 +543,8 @@ def cross_validate(
     baseline_scores = []
     xgboost_scores = []
     catboost_scores = []
+    hist_gradient_boosting_scores = []
+    blend_scores = []
     neural_scores = []
     xgboost_parameters = []
     catboost_parameters = []
@@ -600,6 +651,32 @@ def cross_validate(
         )
         catboost_parameters.append(catboost_params)
 
+        hist_gradient_boosting = build_hist_gradient_boosting_model(
+            numeric_columns,
+            categorical_columns,
+            random_state + fold_index,
+        )
+        hist_gradient_boosting.fit(fold_features, np.log1p(fold_target))
+        hist_log_predictions = np.clip(
+            hist_gradient_boosting.predict(validation_features),
+            0,
+            LOG_MAX_HOURS,
+        )
+        hist_predictions = np.expm1(hist_log_predictions)
+        hist_gradient_boosting_scores.append(
+            root_mean_squared_log_error(validation_target, hist_predictions)
+        )
+        blended_log_predictions = np.clip(
+            CATBOOST_BLEND_WEIGHT * np.log1p(catboost_predictions)
+            + (1 - CATBOOST_BLEND_WEIGHT) * hist_log_predictions,
+            0,
+            LOG_MAX_HOURS,
+        )
+        blended_predictions = np.expm1(blended_log_predictions)
+        blend_scores.append(
+            root_mean_squared_log_error(validation_target, blended_predictions)
+        )
+
         neural_model = TorchTabularRegressor(
             numeric_columns,
             categorical_columns,
@@ -630,6 +707,8 @@ def cross_validate(
         baseline_scores,
         xgboost_scores,
         catboost_scores,
+        hist_gradient_boosting_scores,
+        blend_scores,
         neural_scores,
         xgboost_parameters,
         catboost_parameters,
@@ -645,7 +724,7 @@ def predict(
     search_iterations: int,
     random_state: int,
 ) -> tuple[float, dict[str, float | int]]:
-    features, target, feature_columns, _, categorical_columns = (
+    features, target, feature_columns, numeric_columns, categorical_columns = (
         load_training_data(train_path)
     )
     if not test_path.is_file():
@@ -679,8 +758,30 @@ def predict(
     )
     model = build_catboost_model(best_params, categorical_columns, random_state)
     model.fit(prepared_features, np.log1p(target))
+    hist_gradient_boosting = build_hist_gradient_boosting_model(
+        numeric_columns,
+        categorical_columns,
+        random_state,
+    )
+    hist_gradient_boosting.fit(features, np.log1p(target))
+    cat_log_predictions = np.clip(
+        model.predict(prepared_test_features),
+        0,
+        LOG_MAX_HOURS,
+    )
+    hist_log_predictions = np.clip(
+        hist_gradient_boosting.predict(test_features),
+        0,
+        LOG_MAX_HOURS,
+    )
+    blended_log_predictions = np.clip(
+        CATBOOST_BLEND_WEIGHT * cat_log_predictions
+        + (1 - CATBOOST_BLEND_WEIGHT) * hist_log_predictions,
+        0,
+        LOG_MAX_HOURS,
+    )
     predictions = np.clip(
-        np.expm1(model.predict(prepared_test_features)),
+        np.expm1(blended_log_predictions),
         0,
         MAX_HOURS,
     )
@@ -717,8 +818,13 @@ def main() -> None:
             args.search_iterations,
             args.random_state,
         )
-        print(f"Best tuning-CV RMSLE: {cv_rmsle:.5f}")
+        print(f"CatBoost tuning-CV RMSLE (selection score): {cv_rmsle:.5f}")
         print(f"Selected CatBoost parameters: {best_params}")
+        print(
+            "Prediction blend in log space: "
+            f"{CATBOOST_BLEND_WEIGHT:.0%} CatBoost / "
+            f"{1 - CATBOOST_BLEND_WEIGHT:.0%} HistGB"
+        )
         print(f"Wrote predictions to {args.output}")
         return
 
@@ -726,6 +832,8 @@ def main() -> None:
         baseline_scores,
         xgboost_scores,
         catboost_scores,
+        hist_gradient_boosting_scores,
+        blend_scores,
         neural_scores,
         xgboost_parameters,
         catboost_parameters,
@@ -740,6 +848,8 @@ def main() -> None:
         baseline,
         xgboost,
         catboost,
+        hist_gradient_boosting,
+        blend,
         neural,
         xgb_params,
         cat_params,
@@ -749,6 +859,8 @@ def main() -> None:
             baseline_scores,
             xgboost_scores,
             catboost_scores,
+            hist_gradient_boosting_scores,
+            blend_scores,
             neural_scores,
             xgboost_parameters,
             catboost_parameters,
@@ -759,6 +871,8 @@ def main() -> None:
         print(
             f"Fold {index}: Extra Trees RMSLE {baseline:.5f}; "
             f"XGBoost RMSLE {xgboost:.5f}; CatBoost RMSLE {catboost:.5f}; "
+            f"HistGB RMSLE {hist_gradient_boosting:.5f}; "
+            f"blend RMSLE {blend:.5f}; "
             f"PyTorch MLP RMSLE {neural:.5f}"
         )
         print(f"  XGBoost parameters: {xgb_params}")
@@ -767,14 +881,23 @@ def main() -> None:
     baseline_mean = np.mean(baseline_scores)
     xgboost_mean = np.mean(xgboost_scores)
     catboost_mean = np.mean(catboost_scores)
+    hist_gradient_boosting_mean = np.mean(hist_gradient_boosting_scores)
+    blend_mean = np.mean(blend_scores)
     neural_mean = np.mean(neural_scores)
     print(f"Extra Trees mean RMSLE: {baseline_mean:.5f} +/- {np.std(baseline_scores):.5f}")
     print(f"XGBoost mean RMSLE: {xgboost_mean:.5f} +/- {np.std(xgboost_scores):.5f}")
     print(f"CatBoost mean RMSLE: {catboost_mean:.5f} +/- {np.std(catboost_scores):.5f}")
+    print(
+        "HistGB mean RMSLE: "
+        f"{hist_gradient_boosting_mean:.5f} +/- "
+        f"{np.std(hist_gradient_boosting_scores):.5f}"
+    )
+    print(f"Blend mean RMSLE: {blend_mean:.5f} +/- {np.std(blend_scores):.5f}")
     print(f"PyTorch MLP mean RMSLE: {neural_mean:.5f} +/- {np.std(neural_scores):.5f}")
     print(f"XGBoost improvement vs Extra Trees: {baseline_mean - xgboost_mean:.5f}")
     print(f"MLP improvement vs Extra Trees: {baseline_mean - neural_mean:.5f}")
     print(f"CatBoost improvement vs Extra Trees: {baseline_mean - catboost_mean:.5f}")
+    print(f"Blend improvement vs Extra Trees: {baseline_mean - blend_mean:.5f}")
 
 
 if __name__ == "__main__":
